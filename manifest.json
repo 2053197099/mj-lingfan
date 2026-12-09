@@ -7,6 +7,8 @@
   "host_permissions": [
     "https://www.midjourney.com/*",
     "https://midjourney.com/*",
+    "https://legacy.midjourney.com/*",
+    "https://nijijourney.com/*",
     "https://api.mymemory.translated.net/*"
   ],
   "background": {
@@ -22,7 +24,9 @@
     {
       "matches": [
         "https://www.midjourney.com/*",
-        "https://midjourney.com/*"
+        "https://midjourney.com/*",
+        "https://legacy.midjourney.com/imagine",
+        "https://nijijourney.com/explore?tab=top"
       ],
       "js": ["content.js"],
       "run_at": "document_idle"
@@ -42,7 +46,9 @@
       ],
       "matches": [
         "https://www.midjourney.com/*",
-        "https://midjourney.com/*"
+        "https://midjourney.com/*",
+        "https://legacy.midjourney.com/*",
+        "https://nijijourney.com/*"
       ]
     }
   ],
