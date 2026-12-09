@@ -25,7 +25,7 @@
       "matches": [
         "https://www.midjourney.com/*",
         "https://midjourney.com/*",
-        "https://legacy.midjourney.com/imagine",
+        "https://legacy.midjourney.com/*",
         "https://nijijourney.com/explore?tab=top"
       ],
       "js": ["content.js"],
