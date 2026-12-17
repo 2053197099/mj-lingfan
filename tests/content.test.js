@@ -16,13 +16,13 @@ function createContentContext() {
     },
     document: { getElementById: () => ({}) },
     window: { innerHeight: 900, innerWidth: 1440 }, URL, AbortSignal,
-    crypto,
+    crypto, Blob,
     setTimeout,
     clearTimeout,
     console
   });
   const source = fs.readFileSync(path.join(__dirname, "..", "content.js"), "utf8");
-  vm.runInContext(source.replace(/\}\)\(\);\s*$/, "Object.assign(globalThis, { nativeDownloadButton, downloadImageUrls, imageGroupUrls, normalizeStoredQueue, buildTextTasks, buildSuffix, expandVariableCombinations, bindEvents, checkAutoDownloads, findSendButton, dispatchEnter, waitForComposerSubmission, setAspectRatio, saveState, clearLogs, startQueue, updateLivePanels, state, DEFAULT_SETTINGS, setTestShadow: (value) => { shadow = value; }, setTestRender: (value) => { render = value; } });\n})();"), context);
+  vm.runInContext(source.replace(/\}\)\(\);\s*$/, "Object.assign(globalThis, { ensureImageHoverOverlay, setImageForTest: image => { imageHoverTarget = image; }, jpegBlob, downloadImageUrls, imageGroupUrls, normalizeStoredQueue, buildTextTasks, buildSuffix, expandVariableCombinations, bindEvents, checkAutoDownloads, findSendButton, dispatchEnter, waitForComposerSubmission, setAspectRatio, saveState, clearLogs, startQueue, updateLivePanels, state, DEFAULT_SETTINGS, setTestShadow: (value) => { shadow = value; }, setTestRender: (value) => { render = value; } });\n})();"), context);
   context.savedState = () => saved;
   return context;
 }
@@ -231,7 +231,7 @@ test("panel events attach to the replaceable panel and dragging uses its geometr
 });
 
 test("automatic downloads skip existing images and submit each new image once", async () => {
-  const context = createContentContext();
+  const context = downloadContext();
   const image = (src) => ({ src, getBoundingClientRect: () => ({ width: 100, height: 100 }) });
   context.document.images = [image("https://example.test/existing.png")];
   const downloads = [];
@@ -244,11 +244,12 @@ test("automatic downloads skip existing images and submit each new image once", 
   context.document.images.push(image("https://example.test/new.png"));
   await context.checkAutoDownloads();
   await context.checkAutoDownloads();
-  assert.deepEqual(downloads, ["https://example.test/new.png"]);
+  assert.deepEqual(context.requests, ["https://example.test/new.png"]);
+  assert.deepEqual(downloads, ["data:image/jpeg;base64,abc"]);
 });
 
 test("a rejected download is not recorded as successfully submitted", async () => {
-  const context = createContentContext();
+  const context = downloadContext();
   context.document.images = [];
   context.chrome.runtime.sendMessage = (_message, callback) => callback({ ok: false });
   context.state.settings.autoDownload = true;
@@ -298,8 +299,7 @@ function downloadContext() {
   c.files = [];
   c.fetch = async (url, options) => {
     c.requests.push(url);
-    if (url.endsWith("2.png") && options.credentials === "include") return { ok: false, status: 404 };
-    return { ok: true, blob: async () => ({ size: 50, type: url.endsWith(".png") ? "image/png" : "image/jpeg" }) };
+    return { ok: true, blob: async () => new Blob([new Uint8Array([255,216,255,1,2])], {type:"image/jpeg"}) };
   };
   c.createImageBitmap = async () => ({ close() {} });
   c.FileReader = class {
@@ -315,11 +315,11 @@ test("group saves only this job in index order, preferring exact originals and c
   c.document.images = [...images, { src: cdn + "2.jpeg?original=1" }, { src: cdn.replace("1234", "eeee") + "1.jpeg" }];
   const urls = c.imageGroupUrls(images[0]);
   await c.downloadImageUrls(urls, { silent: true });
-  assert.deepEqual(c.requests, ["0.png", "1.png", "2.png", "2.png", "3.png"].map(name => cdn + name));
+  assert.deepEqual(c.requests, ["0.jpeg", "1.jpeg", "2.jpeg?original=1", "3.jpeg"].map(name => cdn + name));
   assert.equal(c.files.length, 4);
   c.files.forEach((file, i) => {
-    assert.ok(file.waitForCompletion && file.filename.endsWith("-" + i + ".png"));
-    assert.ok(file.url.startsWith("data:image/png"));
+    assert.ok(file.waitForCompletion && file.filename.endsWith("-" + i + ".jpg"));
+    assert.ok(file.url.startsWith("data:image/jpeg"));
   });
 });
 
@@ -361,49 +361,92 @@ test("both additional sites match every path for permissions, scripts and resour
   }
 });
 
-test("a JPEG response to an original PNG request is never counted as success", async () => {
-  const c = downloadContext();
-  const modes = [];
-  c.fetch = async (url, options) => {
-    modes.push(options.credentials);
-    return { ok: true, blob: async () => ({ size: 50, type: "image/jpeg" }) };
-  };
-  await c.downloadImageUrls([cdn + "0.jpeg"], { silent: true });
-  assert.deepEqual(modes, ["include", "omit"]);
-  assert.equal(c.files.length, 0);
-  assert.equal(c.state.downloadedUrls.size, 0);
-});
-
-test("MJ uses native download for the right index and permits retry after failure", async () => {
+test("single click saves only the requested JPG without navigation", async () => {
   const c = downloadContext();
   c.window.location = { hostname: "www.midjourney.com" };
-  c.chrome.runtime.sendMessage = (message, reply) => {
-    c.files.push(message);
-    reply({ ok: c.files.length === 2 });
-  };
-  const save = () => c.downloadImageUrls([cdn + "2_384_N.webp"], { silent: true });
-  await save();
-  assert.equal(c.state.downloadedUrls.size, 0);
-  await save();
-  assert.equal(c.state.downloadedUrls.size, 1);
-  assert.equal(c.files[0].type, "lingfan-original");
-  assert.equal(c.files[0].index, 2);
-  assert.equal(c.requests.length, 0);
+  await c.downloadImageUrls([cdn + "3_384_N.webp"], { silent: true });
+  assert.deepEqual(c.requests, [cdn + "3.jpeg"]);
+  assert.equal(c.files.length, 1);
+  assert.equal(c.files[0].type, "download-url");
+  assert.match(c.files[0].filename, /-3[.]jpg$/);
+  assert.match(c.files[0].url, /^data:image\/jpeg;/);
 });
 
-test("native click requires matching route, loaded stage and unambiguous button", () => {
+test("JPEG bytes are preserved without a second encoding", async () => {
   const c = downloadContext();
-  const job = "12345678-1234-1234-1234-123456789abc";
-  c.location = { href: "https://www.midjourney.com/jobs/" + job + "?index=1" };
-  const image = { src: cdn + "1.jpeg", complete: true, naturalWidth: 1456, getClientRects: () => [{}] };
-  const button = { getClientRects: () => [{}] };
-  const buttons = [button];
-  c.document.querySelectorAll = selector => selector.includes("data-stage-media") ? [image] : buttons;
-  assert.equal(c.nativeDownloadButton(job, 1), button);
-  assert.equal(c.nativeDownloadButton(job, 0), null);
-  image.src = cdn + "2.jpeg";
-  assert.equal(c.nativeDownloadButton(job, 1), null);
-  image.src = cdn + "1.jpeg";
-  buttons.push(button);
-  assert.equal(c.nativeDownloadButton(job, 1), null);
+  const source = new Blob([new Uint8Array([255,216,255,99,17,255,217])], {type:"image/jpeg"});
+  const out = await c.jpegBlob(source);
+  assert.deepEqual(await out.arrayBuffer(), await source.arrayBuffer());
+});
+
+test("WebP fallback encodes JPEG at the decoded dimensions, not the CSS size", async () => {
+  const c = downloadContext();
+  c.fetch = async url => url.endsWith(".jpeg") ? {ok:false,status:403} :
+    {ok:true,blob:async()=>new Blob(["RIFF"],{type:"image/webp"})};
+  c.createImageBitmap = async () => ({width:1456,height:816,close(){}});
+  const canvas = {
+    getContext: () => ({fillRect(){}, drawImage(){}}),
+    toBlob(cb,type,quality) {
+      assert.equal(type,"image/jpeg");
+      assert.equal(quality,0.95);
+      cb(new Blob(["encoded"],{type}));
+    }
+  };
+  c.document.createElement = tag => { assert.equal(tag, "canvas"); return canvas; };
+  await c.downloadImageUrls([cdn+"1_640_N.webp"],{silent:true});
+  assert.deepEqual([canvas.width,canvas.height],[1456,816]);
+  assert.equal(c.files.length,1);
+  assert.match(c.files[0].filename, /-1[.]jpg$/);
+});
+
+test("no new viewer, tab or native download click is used", () => {
+  for (const file of ["content.js","background.js"]) {
+    const src = fs.readFileSync(path.join(__dirname,"..",file),"utf8");
+    assert.doesNotMatch(src,/lingfan-click-original|lingfan-original|chrome\.tabs\.create\(|nativeDownloadButton/);
+  }
+});
+
+function hoverFixture() {
+  const c = downloadContext();
+  const handlers = {};
+  const overlay = {
+    addEventListener() {},
+    querySelectorAll: () => ["one", "all"].map(id => ({
+      dataset: { hoverDownload: id },
+      addEventListener(type, callback) { if (type === "click") handlers[id] = callback; }
+    }))
+  };
+  c.document.createElement = () => overlay;
+  c.document.images = [2,0,1,3].map(i => ({src:cdn+i+".jpeg"}));
+  c.setTestShadow({ appendChild(){}, querySelector(){return null;}, querySelectorAll(){return [];} });
+  c.ensureImageHoverOverlay();
+  c.setImageForTest(c.document.images[0]);
+  return { c, handlers, overlay };
+}
+
+test("right-hand hover button consumes the click and saves only the hovered image", async () => {
+  const { c, handlers, overlay } = hoverFixture();
+  assert.match(overlay.innerHTML,/data-hover-download="one">下载</);
+  let prevented = false, stopped = false;
+  await handlers.one({ preventDefault(){prevented=true;}, stopPropagation(){stopped=true;} });
+  assert.ok(prevented && stopped);
+  assert.deepEqual(c.requests,[cdn+"2.jpeg"]);
+  assert.equal(c.files.length,1);
+  assert.match(c.files[0].filename,/-2[.]jpg$/);
+});
+
+test("left-hand hover button saves the same group in order", async () => {
+  const { c, handlers } = hoverFixture();
+  await handlers.all({ preventDefault(){}, stopPropagation(){} });
+  assert.deepEqual(c.requests,[0,1,2,3].map(i=>cdn+i+".jpeg"));
+  assert.ok(c.files.every(f=>f.filename.endsWith(".jpg")));
+});
+
+test("failed image retrieval does not trigger navigation or a download", async () => {
+  const { c, handlers } = hoverFixture();
+  c.fetch = async () => ({ok:false, status:403});
+  await handlers.one({ preventDefault(){}, stopPropagation(){} });
+  assert.equal(c.files.length,0);
+  assert.equal(c.state.downloadedUrls.size,0);
+  assert.match(c.state.warning,/1 张失败/);
 });

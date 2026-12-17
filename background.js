@@ -23,16 +23,6 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== "object") return false;
 
-  if (message.type === "lingfan-viewer-check") {
-    sendResponse({ helper: originalViewers.has(sender.tab?.id) });
-    return false;
-  }
-
-  if (message.type === "lingfan-original") {
-    downloadOriginal(message, sender).then(sendResponse, error => sendResponse({ ok: false, error: error.message }));
-    return true;
-  }
-
   if (message.type === "download-url") {
     const image = message.waitForCompletion && message.url?.startsWith("data:image/");
     if (image) imageNames.set(message.url, message.filename);
@@ -455,75 +445,4 @@ function watchDownload(id, respond) {
     if (error || !items?.length) finish(false, error?.message || "下载记录不存在");
     else inspect(items[0].state, items[0].error);
   });
-}
-
-const originalTasks = new Map();
-const originalViewers = new Set();
-const delayOriginal = ms => new Promise(resolve => setTimeout(resolve, ms));
-
-async function downloadOriginal({ job, index }, sender) {
-  if (!sender.tab || !sender.url?.startsWith("https://www.midjourney.com/") ||
-      typeof job !== "string" || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(job) ||
-      !Number.isSafeInteger(index) || index < 0 || index > 999) {
-    throw new Error("作品来源或图序无效");
-  }
-  const key = job + "-" + index;
-  if (originalTasks.has(key)) return originalTasks.get(key);
-  const task = runOriginal(job, index, sender);
-  originalTasks.set(key, task);
-  try { return await task; }
-  finally { originalTasks.delete(key); }
-}
-
-async function runOriginal(job, index, sender) {
-  const source = new URL(sender.url);
-  const path = "/jobs/" + job;
-  const here = source.pathname === path && (source.searchParams.get("index") ?? "0") === String(index);
-  const url = source.origin + path + "?index=" + index + "#lingfan-original";
-  let helper;
-  try {
-    if (!here) helper = await chrome.tabs.create({ url, active: false, windowId: sender.tab.windowId });
-    if (helper) originalViewers.add(helper.id);
-    const id = helper ? helper.id : sender.tab.id;
-    const request = { type: "lingfan-click-original", job, index };
-    const deadline = Date.now() + 20000;
-    let startedAfter;
-    for (;;) {
-      startedAfter = new Date().toISOString();
-      let reply;
-      try { reply = await chrome.tabs.sendMessage(id, request); }
-      catch (error) {
-        // Only retry when there was no receiver. A closed reply port may mean a click already happened.
-        if (!helper || !/Receiving end does not exist/.test(error.message)) throw error;
-        reply = { ready: false };
-      }
-      if (reply?.ready) break;
-      if (reply?.ready !== false || Date.now() >= deadline) throw new Error("未找到对应作品的原生下载按钮");
-      await delayOriginal(350);
-    }
-    // Match only a fresh, native PNG for this exact job and index, including Edge's duplicate suffix.
-    const filenameRegex = job + "_" + index + "( [(][0-9]+[)])?[.]png$";
-    const until = Date.now() + 30000;
-    while (Date.now() < until) {
-      const rows = await chrome.downloads.search({ startedAfter, filenameRegex });
-      const row = rows.find(r => !r.byExtensionId && /^(blob:)?https:\/\/(www|cdn)[.]midjourney[.]com\//.test(r.url));
-      if (row) {
-        const result = await new Promise(resolve => watchDownload(row.id, resolve));
-        if (!result.ok) return result;
-        const [file] = await chrome.downloads.search({ id: row.id });
-        if (!file || file.exists === false || file.fileSize <= 0 || file.mime !== "image/png" ||
-            !new RegExp(filenameRegex).test(file.filename)) throw new Error("原图文件类型或名称异常");
-        return result;
-      }
-      await delayOriginal(400);
-    }
-    throw new Error("未确认原生 PNG 下载，请检查浏览器下载记录");
-  } finally {
-    if (helper) {
-      originalViewers.delete(helper.id);
-      const tab = await chrome.tabs.get(helper.id).catch(() => null);
-      // The site removes the fragment on hydration. Never close a navigated or foreground tab.
-      if (tab && !tab.active && !tab.pendingUrl && (tab.url === url || tab.url === url.split("#")[0])) await chrome.tabs.remove(helper.id).catch(() => {});
-    }
-  }
 }

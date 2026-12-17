@@ -1,7 +1,7 @@
 (() => {
   const ROOT_ID = "mj-flow-assistant-root";
   const STORE_KEY = "mjFlowState";
-  const BUILD_LABEL = "1.0.33";
+  const BUILD_LABEL = "1.0.34";
   const APP_NAME = "MJ 灵帆";
 
   const ASPECT_RATIOS = ["1:2", "9:16", "3:4", "1:1", "4:3", "16:9", "2:1", "21:9"];
@@ -208,22 +208,6 @@
 
   async function init() {
     if (document.getElementById(ROOT_ID)) return;
-    if (location.hostname === "www.midjourney.com") {
-      chrome.runtime.onMessage.addListener((message, sender, reply) => {
-        if (sender.id !== chrome.runtime.id || message?.type !== "lingfan-click-original") return false;
-        const button = nativeDownloadButton(message.job, message.index);
-        if (!button) reply({ ready: false });
-        else {
-          button.click();
-          reply({ ready: true });
-        }
-        return false;
-      });
-      // A temporary viewer must never initialize the queue or automatic downloads.
-      if (location.pathname.startsWith("/jobs/") && (location.hash === "#lingfan-original" ||
-          (await sendRuntimeMessage({ type: "lingfan-viewer-check" }))?.helper)) return;
-    }
-
     root = document.createElement("div");
     root.id = ROOT_ID;
     document.documentElement.appendChild(root);
@@ -2290,7 +2274,9 @@
       <button type="button" data-hover-download="all">下载全部</button>
       <button type="button" data-hover-download="one">下载</button>
     `;
-    imageHoverOverlay.addEventListener("pointermove", (event) => event.stopPropagation());
+    for (const eventType of ["pointermove", "pointerdown", "pointerup", "mousedown", "mouseup", "dblclick"]) {
+      imageHoverOverlay.addEventListener(eventType, event => event.stopPropagation());
+    }
     imageHoverOverlay.addEventListener("mouseleave", hideImageHoverOverlay);
     imageHoverOverlay.querySelectorAll("[data-hover-download]").forEach((button) => {
       button.addEventListener("click", async (event) => {
@@ -2383,62 +2369,66 @@
       [...group.values()].sort((a, b) => a.index - b.index));
   }
 
-  async function originalImage(item) {
-    // Fetch from the page context and preserve the original bytes (no canvas conversion).
-    const base = "https://cdn.midjourney.com/" + item.job + "/0_" + item.index;
-    // The detail view displays JPEG, but Midjourney's native download is PNG.
-    const png = !item.preview && /\.png(?:[?#]|$)/i.test(item.url) ? item.url : base + ".png";
-    // Restrict credentialed requests to the known image CDN. Public images may
-    // only allow anonymous CORS. Never mark a display JPEG as an original.
+  async function jpegBlob(source) {
+    const bitmap = await createImageBitmap(source);
+    try {
+      // Preserve the JPEG bytes when available. Never pass a renamed WebP or PNG.
+      const header = new Uint8Array(await source.slice(0, 3).arrayBuffer());
+      if (header[0] === 255 && header[1] === 216 && header[2] === 255) {
+        return source.slice(0, source.size, "image/jpeg");
+      }
+      const canvas = document.createElement("canvas");
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(bitmap, 0, 0);
+      return await new Promise((resolve, reject) => {
+        canvas.toBlob(blob => blob?.type === "image/jpeg" && blob.size
+          ? resolve(blob) : reject(new Error("JPG 编码失败")), "image/jpeg", 0.95);
+      });
+    } finally {
+      bitmap.close();
+    }
+  }
+
+  async function loadJpeg(item) {
+    const candidates = [];
+    if (item.job) {
+      const full = "https://cdn.midjourney.com/" + item.job + "/0_" + item.index + ".jpeg";
+      if (!item.preview && /[.]jpe?g(?:[?#]|$)/i.test(item.url)) candidates.push(item.url);
+      candidates.push(full);
+    }
+    candidates.push(item.url);
     let failure;
-    for (const credentials of ["include", "omit"]) {
+    for (const url of new Set(candidates)) {
       try {
-        const response = await fetch(png, { credentials, signal: AbortSignal.timeout(30000) });
+        const response = await fetch(url, { credentials: "omit", signal: AbortSignal.timeout(30000) });
         if (!response.ok) throw new Error("HTTP " + response.status);
         const blob = await response.blob();
-        if (blob.type !== "image/png" || !blob.size) throw new Error("原图返回 " + blob.type);
-        const bitmap = await createImageBitmap(blob);
-        bitmap.close();
-        const data = await new Promise((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(reader.result);
-          reader.onerror = () => reject(reader.error);
-          reader.readAsDataURL(blob);
-        });
-        return { url: data, extension: "." + blob.type.slice(6) };
+        if (!blob.type.startsWith("image/") || !blob.size) throw new Error("未取得有效图片");
+        return await jpegBlob(blob);
       } catch (error) {
-        failure = failure ? new Error(failure.message + " / " + error.message) : error;
+        failure = error;
       }
     }
     throw failure;
   }
 
-  function nativeDownloadButton(job, index) {
-    const page = new URL(location.href);
-    if (page.pathname !== "/jobs/" + job || (page.searchParams.get("index") ?? "0") !== String(index)) return null;
-    const loaded = Array.from(document.querySelectorAll('[data-stage-media] img')).some(img =>
-      img.complete && img.naturalWidth && img.getClientRects().length &&
-      imageInfo(imageUrl(img)).key === job + "-" + index);
-    if (!loaded) return null;
-    const buttons = Array.from(document.querySelectorAll('button[title="Download image"],button[aria-label="Download image"],button[title="下载图片"]'))
-      .filter(button => !button.disabled && button.getClientRects().length);
-    return buttons.length === 1 ? buttons[0] : null;
-  }
-
   async function saveImage(item, index) {
-    let response;
-    if (item.job && window.location?.hostname === "www.midjourney.com") {
-      response = await sendRuntimeMessage({
-        type: "lingfan-original", job: item.job, index: item.index
-      });
-    } else {
-      const file = item.job ? await originalImage(item) : { url: item.url, extension: guessExtension(item.url) };
-      const name = item.job ? item.key : Date.now() + "-" + (index + 1);
-      response = await sendRuntimeMessage({
-        type: "download-url", waitForCompletion: true, url: file.url,
-        filename: "midjourney-visible/mj-" + name + file.extension
-      });
-    }
+    const jpeg = await loadJpeg(item);
+    const url = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(jpeg);
+    });
+    const name = item.job ? item.key : Date.now() + "-" + (index + 1);
+    const response = await sendRuntimeMessage({
+      type: "download-url", waitForCompletion: true, url,
+      filename: "midjourney-visible/mj-" + name + ".jpg"
+    });
     if (!response?.ok) throw new Error(response?.error || "下载失败");
     state.downloadedUrls.add(item.key);
     autoFailures.delete(item.key);
@@ -2606,16 +2596,6 @@
       .filter(Boolean)
       .filter((src) => /^https?:\/\//.test(src))
       .filter((src) => !/avatar|logo|icon|sprite|favicon|emoji/i.test(src));
-  }
-
-  function guessExtension(url) {
-    try {
-      const pathname = new URL(url).pathname;
-      const match = pathname.match(/\.(png|jpe?g|webp|gif)(?:$|\?)/i);
-      return match ? `.${match[1].toLowerCase().replace("jpeg", "jpg")}` : ".jpg";
-    } catch {
-      return ".jpg";
-    }
   }
 
   function sendRuntimeMessage(message) {
