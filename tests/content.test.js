@@ -15,13 +15,14 @@ function createContentContext() {
       } }
     },
     document: { getElementById: () => ({}) },
+    window: { innerHeight: 900, innerWidth: 1440 }, URL, AbortSignal,
     crypto,
     setTimeout,
     clearTimeout,
     console
   });
   const source = fs.readFileSync(path.join(__dirname, "..", "content.js"), "utf8");
-  vm.runInContext(source.replace(/\}\)\(\);\s*$/, "Object.assign(globalThis, { normalizeStoredQueue, buildTextTasks, buildSuffix, expandVariableCombinations, bindEvents, checkAutoDownloads, findSendButton, dispatchEnter, waitForComposerSubmission, setAspectRatio, saveState, clearLogs, startQueue, updateLivePanels, state, DEFAULT_SETTINGS, setTestShadow: (value) => { shadow = value; }, setTestRender: (value) => { render = value; } });\n})();"), context);
+  vm.runInContext(source.replace(/\}\)\(\);\s*$/, "Object.assign(globalThis, { nativeDownloadButton, downloadImageUrls, imageGroupUrls, normalizeStoredQueue, buildTextTasks, buildSuffix, expandVariableCombinations, bindEvents, checkAutoDownloads, findSendButton, dispatchEnter, waitForComposerSubmission, setAspectRatio, saveState, clearLogs, startQueue, updateLivePanels, state, DEFAULT_SETTINGS, setTestShadow: (value) => { shadow = value; }, setTestRender: (value) => { render = value; } });\n})();"), context);
   context.savedState = () => saved;
   return context;
 }
@@ -287,4 +288,122 @@ test("uncleared prompt is not reported as successfully submitted", async () => {
   await assert.rejects(context.waitForComposerSubmission({ isConnected: true, value: "still here" }, ""), /发送未确认/);
   clock = 0;
   await context.waitForComposerSubmission({ isConnected: true, value: "" }, "");
+});
+
+const cdn = "https://cdn.midjourney.com/12345678-1234-1234-1234-123456789abc/0_";
+function downloadContext() {
+  const c = createContentContext();
+  c.document.images = [];
+  c.requests = [];
+  c.files = [];
+  c.fetch = async (url, options) => {
+    c.requests.push(url);
+    if (url.endsWith("2.png") && options.credentials === "include") return { ok: false, status: 404 };
+    return { ok: true, blob: async () => ({ size: 50, type: url.endsWith(".png") ? "image/png" : "image/jpeg" }) };
+  };
+  c.createImageBitmap = async () => ({ close() {} });
+  c.FileReader = class {
+    readAsDataURL(blob) { this.result = "data:" + blob.type + ";base64,abc"; this.onload(); }
+  };
+  c.chrome.runtime.sendMessage = (message, cb) => { c.files.push(message); cb({ ok: true }); };
+  return c;
+}
+
+test("group saves only this job in index order, preferring exact originals and collapsing previews", async () => {
+  const c = downloadContext();
+  const images = [3, 1, 0, 2].map(i => ({ src: cdn + i + "_640_N.webp?method=shortest" }));
+  c.document.images = [...images, { src: cdn + "2.jpeg?original=1" }, { src: cdn.replace("1234", "eeee") + "1.jpeg" }];
+  const urls = c.imageGroupUrls(images[0]);
+  await c.downloadImageUrls(urls, { silent: true });
+  assert.deepEqual(c.requests, ["0.png", "1.png", "2.png", "2.png", "3.png"].map(name => cdn + name));
+  assert.equal(c.files.length, 4);
+  c.files.forEach((file, i) => {
+    assert.ok(file.waitForCompletion && file.filename.endsWith("-" + i + ".png"));
+    assert.ok(file.url.startsWith("data:image/png"));
+  });
+});
+
+test("manual duplicate clicks share one download and a failed decode can be retried", async () => {
+  const c = downloadContext();
+  const save = () => c.downloadImageUrls([cdn + "3.jpeg"], { silent: true });
+  const decode = c.createImageBitmap;
+  c.createImageBitmap = async () => { throw new Error("bad image"); };
+  await save();
+  assert.equal(c.files.length, 0);
+  assert.equal(c.state.downloadedUrls.size, 0);
+  c.createImageBitmap = decode;
+  await Promise.all([save(), save()]);
+  assert.equal(c.files.length, 1);
+});
+
+test("automatic download retries interrupted originals and ignores subsequent preview changes", async () => {
+  const c = downloadContext();
+  c.state.settings.autoDownload = true;
+  await c.checkAutoDownloads();
+  const img = { src: cdn + "1_640_N.webp", getBoundingClientRect: () => ({ left: 0, right: 200, top: 0, bottom: 200, width: 200, height: 200 }) };
+  c.document.images.push(img);
+  c.document.elementFromPoint = () => img;
+  let attempts = 0;
+  c.chrome.runtime.sendMessage = (_, cb) => cb({ ok: ++attempts === 2 });
+  await c.checkAutoDownloads();
+  assert.equal(c.state.downloadedUrls.size, 0);
+  await c.checkAutoDownloads();
+  img.src = cdn + "1.jpeg";
+  await c.checkAutoDownloads();
+  assert.equal(attempts, 2);
+  assert.equal(c.state.downloadedUrls.size, 1);
+});
+
+test("both additional sites match every path for permissions, scripts and resources", () => {
+  const manifest = require("../manifest.json");
+  for (const patterns of [manifest.host_permissions, manifest.content_scripts[0].matches, manifest.web_accessible_resources[0].matches]) {
+    for (const host of ["legacy.midjourney.com", "nijijourney.com"]) assert.ok(patterns.includes("https://" + host + "/*"));
+  }
+});
+
+test("a JPEG response to an original PNG request is never counted as success", async () => {
+  const c = downloadContext();
+  const modes = [];
+  c.fetch = async (url, options) => {
+    modes.push(options.credentials);
+    return { ok: true, blob: async () => ({ size: 50, type: "image/jpeg" }) };
+  };
+  await c.downloadImageUrls([cdn + "0.jpeg"], { silent: true });
+  assert.deepEqual(modes, ["include", "omit"]);
+  assert.equal(c.files.length, 0);
+  assert.equal(c.state.downloadedUrls.size, 0);
+});
+
+test("MJ uses native download for the right index and permits retry after failure", async () => {
+  const c = downloadContext();
+  c.window.location = { hostname: "www.midjourney.com" };
+  c.chrome.runtime.sendMessage = (message, reply) => {
+    c.files.push(message);
+    reply({ ok: c.files.length === 2 });
+  };
+  const save = () => c.downloadImageUrls([cdn + "2_384_N.webp"], { silent: true });
+  await save();
+  assert.equal(c.state.downloadedUrls.size, 0);
+  await save();
+  assert.equal(c.state.downloadedUrls.size, 1);
+  assert.equal(c.files[0].type, "lingfan-original");
+  assert.equal(c.files[0].index, 2);
+  assert.equal(c.requests.length, 0);
+});
+
+test("native click requires matching route, loaded stage and unambiguous button", () => {
+  const c = downloadContext();
+  const job = "12345678-1234-1234-1234-123456789abc";
+  c.location = { href: "https://www.midjourney.com/jobs/" + job + "?index=1" };
+  const image = { src: cdn + "1.jpeg", complete: true, naturalWidth: 1456, getClientRects: () => [{}] };
+  const button = { getClientRects: () => [{}] };
+  const buttons = [button];
+  c.document.querySelectorAll = selector => selector.includes("data-stage-media") ? [image] : buttons;
+  assert.equal(c.nativeDownloadButton(job, 1), button);
+  assert.equal(c.nativeDownloadButton(job, 0), null);
+  image.src = cdn + "2.jpeg";
+  assert.equal(c.nativeDownloadButton(job, 1), null);
+  image.src = cdn + "1.jpeg";
+  buttons.push(button);
+  assert.equal(c.nativeDownloadButton(job, 1), null);
 });

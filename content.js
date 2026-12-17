@@ -1,7 +1,7 @@
 (() => {
   const ROOT_ID = "mj-flow-assistant-root";
   const STORE_KEY = "mjFlowState";
-  const BUILD_LABEL = "1.0.29";
+  const BUILD_LABEL = "1.0.33";
   const APP_NAME = "MJ 灵帆";
 
   const ASPECT_RATIOS = ["1:2", "9:16", "3:4", "1:1", "4:3", "16:9", "2:1", "21:9"];
@@ -197,6 +197,8 @@
   let imageHoverTarget = null;
   let countdownTimer = null;
   let autoDownloadEnabled = false;
+  const pendingDownloads = new Map();
+  const autoFailures = new Map();
   let autoDownloadBusy = false;
   const handledSendTaskIds = new Set();
   const activeSendTaskIds = new Set();
@@ -206,6 +208,21 @@
 
   async function init() {
     if (document.getElementById(ROOT_ID)) return;
+    if (location.hostname === "www.midjourney.com") {
+      chrome.runtime.onMessage.addListener((message, sender, reply) => {
+        if (sender.id !== chrome.runtime.id || message?.type !== "lingfan-click-original") return false;
+        const button = nativeDownloadButton(message.job, message.index);
+        if (!button) reply({ ready: false });
+        else {
+          button.click();
+          reply({ ready: true });
+        }
+        return false;
+      });
+      // A temporary viewer must never initialize the queue or automatic downloads.
+      if (location.pathname.startsWith("/jobs/") && (location.hash === "#lingfan-original" ||
+          (await sendRuntimeMessage({ type: "lingfan-viewer-check" }))?.helper)) return;
+    }
 
     root = document.createElement("div");
     root.id = ROOT_ID;
@@ -2219,8 +2236,9 @@
     const silent = options.silent === true;
     const images = visibleImageUrls();
 
-    const unique = [...new Set(images)]
-      .filter((src) => !onlyNew || !state.downloadedUrls.has(src))
+    const unique = orderedImages(images)
+      .filter(({ key }) => !onlyNew || (!state.downloadedUrls.has(key) && (autoFailures.get(key) || 0) < 3))
+      .map(({ url }) => url)
       .slice(0, 200);
     if (!unique.length) {
       if (!silent) {
@@ -2230,7 +2248,7 @@
       return;
     }
 
-    await downloadImageUrls(unique, { silent, limit: 200, label: "可见图片" });
+    await downloadImageUrls(unique, { silent, onlyNew, limit: 200, label: "可见图片" });
   }
 
   function bindImageHoverDownloads() {
@@ -2245,6 +2263,7 @@
   async function checkAutoDownloads() {
     if (!state.settings.autoDownload) {
       autoDownloadEnabled = false;
+      autoFailures.clear();
       return;
     }
     if (!autoDownloadEnabled) {
@@ -2343,33 +2362,125 @@
     imageHoverOverlay.style.display = "none";
   }
 
-  async function downloadImageUrls(urls, options = {}) {
-    const unique = [...new Set(urls)].filter(Boolean).slice(0, options.limit || 20);
-    if (!unique.length) return;
-    let submitted = 0;
-    for (let index = 0; index < unique.length; index += 1) {
-      const url = unique[index];
-      const response = await sendRuntimeMessage({
-        type: "download-url",
-        url,
-        filename: `midjourney-visible/mj-${Date.now()}-${index + 1}${guessExtension(url)}`
+  function imageInfo(url) {
+    const match = url.match(/^https:\/\/cdn\.midjourney\.com\/([0-9a-f-]{36})\/0_(\d+)(_\d+[^/.?#]*)?\.(?:png|jpeg|jpg|webp|avif)(?:[?#].*)?$/i);
+    if (!match) return { key: url, url };
+    const job = match[1].toLowerCase();
+    const index = Number(match[2]);
+    return { key: job + "-" + index, url, job, index, preview: Boolean(match[3]) };
+  }
+
+  function orderedImages(urls) {
+    const groups = new Map();
+    for (const url of urls.filter(Boolean)) {
+      const item = imageInfo(url);
+      const id = item.job || item.key;
+      if (!groups.has(id)) groups.set(id, new Map());
+      const group = groups.get(id);
+      if (!group.has(item.key) || !item.preview) group.set(item.key, item);
+    }
+    return Array.from(groups.values()).flatMap(group =>
+      [...group.values()].sort((a, b) => a.index - b.index));
+  }
+
+  async function originalImage(item) {
+    // Fetch from the page context and preserve the original bytes (no canvas conversion).
+    const base = "https://cdn.midjourney.com/" + item.job + "/0_" + item.index;
+    // The detail view displays JPEG, but Midjourney's native download is PNG.
+    const png = !item.preview && /\.png(?:[?#]|$)/i.test(item.url) ? item.url : base + ".png";
+    // Restrict credentialed requests to the known image CDN. Public images may
+    // only allow anonymous CORS. Never mark a display JPEG as an original.
+    let failure;
+    for (const credentials of ["include", "omit"]) {
+      try {
+        const response = await fetch(png, { credentials, signal: AbortSignal.timeout(30000) });
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        const blob = await response.blob();
+        if (blob.type !== "image/png" || !blob.size) throw new Error("原图返回 " + blob.type);
+        const bitmap = await createImageBitmap(blob);
+        bitmap.close();
+        const data = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = () => reject(reader.error);
+          reader.readAsDataURL(blob);
+        });
+        return { url: data, extension: "." + blob.type.slice(6) };
+      } catch (error) {
+        failure = failure ? new Error(failure.message + " / " + error.message) : error;
+      }
+    }
+    throw failure;
+  }
+
+  function nativeDownloadButton(job, index) {
+    const page = new URL(location.href);
+    if (page.pathname !== "/jobs/" + job || (page.searchParams.get("index") ?? "0") !== String(index)) return null;
+    const loaded = Array.from(document.querySelectorAll('[data-stage-media] img')).some(img =>
+      img.complete && img.naturalWidth && img.getClientRects().length &&
+      imageInfo(imageUrl(img)).key === job + "-" + index);
+    if (!loaded) return null;
+    const buttons = Array.from(document.querySelectorAll('button[title="Download image"],button[aria-label="Download image"],button[title="下载图片"]'))
+      .filter(button => !button.disabled && button.getClientRects().length);
+    return buttons.length === 1 ? buttons[0] : null;
+  }
+
+  async function saveImage(item, index) {
+    let response;
+    if (item.job && window.location?.hostname === "www.midjourney.com") {
+      response = await sendRuntimeMessage({
+        type: "lingfan-original", job: item.job, index: item.index
       });
-      if (response?.ok) {
-        state.downloadedUrls.add(url);
-        submitted += 1;
+    } else {
+      const file = item.job ? await originalImage(item) : { url: item.url, extension: guessExtension(item.url) };
+      const name = item.job ? item.key : Date.now() + "-" + (index + 1);
+      response = await sendRuntimeMessage({
+        type: "download-url", waitForCompletion: true, url: file.url,
+        filename: "midjourney-visible/mj-" + name + file.extension
+      });
+    }
+    if (!response?.ok) throw new Error(response?.error || "下载失败");
+    state.downloadedUrls.add(item.key);
+    autoFailures.delete(item.key);
+  }
+
+  async function downloadImageUrls(urls, options = {}) {
+    const items = orderedImages(urls).slice(0, options.limit || 20);
+    let saved = 0;
+    let failed = 0;
+    for (const [index, item] of items.entries()) {
+      if (options.onlyNew && !state.settings.autoDownload) break;
+      if (options.onlyNew && state.downloadedUrls.has(item.key)) continue;
+      if (pendingDownloads.has(item.key)) continue;
+      const task = saveImage(item, index);
+      pendingDownloads.set(item.key, task);
+      try {
+        await task;
+        saved++;
+      } catch (error) {
+        failed++;
+        if (options.onlyNew) autoFailures.set(item.key, (autoFailures.get(item.key) || 0) + 1);
+        addLog("图片下载失败，" + error.message, "error");
+      } finally {
+        pendingDownloads.delete(item.key);
       }
       await sleep(80);
     }
-    if (submitted) addLog(`已提交 ${submitted} 张${options.label || "图片"}到浏览器下载。`, "success");
-    if (!options.silent) {
-      if (submitted < unique.length) setWarning(`已提交 ${submitted} 张，${unique.length - submitted} 张下载失败，请重试。`);
-      else setStatus(`已提交 ${submitted} 张${options.label || "图片"}到浏览器下载。`);
-      render();
-    }
+    const summary = "已下载 " + saved + " 张" + (options.label || "图片");
+    if (saved) addLog(summary, "success");
+    if (failed) setWarning(summary + "，" + failed + " 张失败，请重试。");
+    if (!failed && !options.onlyNew && !state.running) setStatus(summary);
+    if (!options.silent) render();
+    else if (shadow && (saved || failed)) updateLivePanels();
   }
 
   function imageGroupUrls(image) {
     const current = imageUrl(image);
+    const { job } = imageInfo(current);
+    if (job) {
+      return orderedImages([current, ...Array.from(document.images, imageUrl)])
+        .filter(item => item.job === job).map(item => item.url);
+    }
     let node = image.parentElement;
     for (let depth = 0; node && depth < 7; depth += 1, node = node.parentElement) {
       const urls = [...node.querySelectorAll("img")]
@@ -2387,7 +2498,7 @@
   }
 
   function markVisibleImagesAsSeen() {
-    visibleImageUrls().forEach((url) => state.downloadedUrls.add(url));
+    visibleImageUrls().forEach((url) => state.downloadedUrls.add(imageInfo(url).key));
   }
 
   function exportQueue() {
@@ -2481,7 +2592,15 @@
     return [...document.images]
       .filter((image) => {
         const rect = image.getBoundingClientRect();
-        return rect.width >= 80 && rect.height >= 80;
+        if (rect.width < 80 || rect.height < 80) return false;
+        if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= window.innerHeight || rect.left >= window.innerWidth) return false;
+        if (imageInfo(imageUrl(image)).job) {
+          const x = (Math.max(0, rect.left) + Math.min(window.innerWidth, rect.right)) / 2;
+          const y = (Math.max(0, rect.top) + Math.min(window.innerHeight, rect.bottom)) / 2;
+          const hit = document.elementFromPoint(x, y);
+          if (hit !== image && !image.closest("a")?.contains(hit) && hit !== image.parentElement) return false;
+        }
+        return true;
       })
       .map((image) => image.currentSrc || image.src)
       .filter(Boolean)
